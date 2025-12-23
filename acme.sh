@@ -4611,12 +4611,26 @@ issue() {
     fi
     _debug2 "_notAfter" "$_notAfter"
 
+    _replaces_cert_id=""
+    if [ "$_ACME_IS_RENEW" ] && [ "$ACME_RENEWAL_INFO" ]; then
+      _debug "Attempting to get certificate ID for ARI replaces field"
+      _replaces_cert_id="$(_getCertID "$CERT_PATH")"
+      if [ "$_replaces_cert_id" ]; then
+        _info "Using ARI: Certificate ID for ARI replaces field: $_replaces_cert_id"
+      else
+        _debug "Failed to get certificate ID, will not use ARI replaces field"
+      fi
+    fi
+
     _newOrderObj="{\"identifiers\": [$_identifiers]"
     if [ "$_notBefore" ]; then
       _newOrderObj="$_newOrderObj,\"notBefore\": \"$_notBefore\""
     fi
     if [ "$_notAfter" ]; then
       _newOrderObj="$_newOrderObj,\"notAfter\": \"$_notAfter\""
+    fi
+    if [ "$_replaces_cert_id" ]; then
+      _newOrderObj="$_newOrderObj,\"replaces\": \"$_replaces_cert_id\""
     fi
     _debug "STEP 1, Ordering a Certificate"
     if ! _send_signed_request "$ACME_NEW_ORDER" "$_newOrderObj}"; then
@@ -5376,6 +5390,13 @@ $_authorizations_map"
     Le_NextRenewTime=$(_math "$Le_CertCreateTime" + "$Le_RenewalDays" \* 24 \* 60 \* 60)
     Le_NextRenewTime=$(_math "$Le_NextRenewTime" - 86400)
     Le_NextRenewTimeStr=$(_time2str "$Le_NextRenewTime")
+
+    _ari_renew_time="$(_get_ari_renew_time "$CERT_PATH")"
+    if [ "$_ari_renew_time" ] && [ "$_ari_renew_time" -lt "$Le_NextRenewTime" ]; then
+      _info "Using ARI selected time for next renewal: $(_time2str "$_ari_renew_time")"
+      Le_NextRenewTime="$_ari_renew_time"
+      Le_NextRenewTimeStr="$(_time2str "$Le_NextRenewTime")"
+    fi
   fi
   _savedomainconf "Le_NextRenewTimeStr" "$Le_NextRenewTimeStr"
   _savedomainconf "Le_NextRenewTime" "$Le_NextRenewTime"
@@ -5475,15 +5496,31 @@ renew() {
   _debug2 "initpath again."
   _initpath "$Le_Domain" "$_isEcc"
 
-  if [ -z "$FORCE" ] && [ "$Le_NextRenewTime" ] && [ "$(_time)" -lt "$Le_NextRenewTime" ]; then
-    _info "Skipping. Next renewal time is: $(__green "$Le_NextRenewTimeStr")"
-    _info "Add '$(__red '--force')' to force renewal."
-    if [ -z "$_ACME_IN_RENEWALL" ]; then
-      if [ $_set_level -ge $NOTIFY_LEVEL_SKIP ]; then
-        _send_notify "Renew $Le_Domain skipped" "Good, the cert is skipped." "$NOTIFY_HOOK" "$RENEW_SKIP"
+  if [ -z "$FORCE" ]; then
+    if [ -z "$Le_NextRenewTime" ] || [ "$(_time)" -gt "$Le_NextRenewTime" ]; then
+      _ari_renew_time="$(_get_ari_renew_time "$CERT_PATH")"
+
+      if [ "$_ari_renew_time" ]; then
+        if [ -z "$Le_NextRenewTime" ] || [ "$_ari_renew_time" -lt "$Le_NextRenewTime" ]; then
+          _info "Using ARI selected time for next renewal: $(_time2str "$_ari_renew_time")"
+          Le_NextRenewTime="$_ari_renew_time"
+          Le_NextRenewTimeStr="$(_time2str "$Le_NextRenewTime")"
+          _savedomainconf "Le_NextRenewTimeStr" "$Le_NextRenewTimeStr"
+          _savedomainconf "Le_NextRenewTime" "$Le_NextRenewTime"
+        fi
       fi
     fi
-    return "$RENEW_SKIP"
+
+    if [ "$Le_NextRenewTime" ] && [ "$(_time)" -lt "$Le_NextRenewTime" ]; then
+      _info "Skipping. Next renewal time is: $(__green "$Le_NextRenewTimeStr")"
+      _info "Add '$(__red '--force')' to force renewal."
+      if [ -z "$_ACME_IN_RENEWALL" ]; then
+        if [ $_set_level -ge $NOTIFY_LEVEL_SKIP ]; then
+          _send_notify "Renew $Le_Domain skipped" "Good, the cert is skipped." "$NOTIFY_HOOK" "$RENEW_SKIP"
+        fi
+      fi
+      return "$RENEW_SKIP"
+    fi
   fi
 
   if [ "$_ACME_IN_CRON" = "1" ] && [ -z "$Le_CertCreateTime" ]; then
@@ -6434,21 +6471,105 @@ _getSerial() {
 }
 
 #cert
-_get_ARI() {
+_getCertID() {
   _cert="$1"
+
+  if [ ! -f "$_cert" ]; then
+    _err "Certificate file not found, could not get certificate ID: $_cert"
+    return 1
+  fi
+
   _aki=$(_getAKI "$_cert")
   _ser=$(_getSerial "$_cert")
   _debug2 "_aki" "$_aki"
   _debug2 "_ser" "$_ser"
+
+  if [ -z "$_aki" ] || [ -z "$_ser" ]; then
+    return 1
+  fi
 
   _akiurl="$(echo "$_aki" | _h2b | _base64 | tr -d = | _url_encode)"
   _debug2 "_akiurl" "$_akiurl"
   _serurl="$(echo "$_ser" | _h2b | _base64 | tr -d = | _url_encode)"
   _debug2 "_serurl" "$_serurl"
 
-  _ARI_URL="$ACME_RENEWAL_INFO/$_akiurl.$_serurl"
-  _get "$_ARI_URL"
+  printf "%s" "$_akiurl.$_serurl"
+}
 
+#cert
+_get_ARI() {
+  _cert="$1"
+  _cert_id="$(_getCertID "$_cert")"
+
+  if [ -z "$_cert_id" ]; then
+    return 1
+  fi
+
+  _ARI_URL="$ACME_RENEWAL_INFO/$_cert_id"
+  _debug "Fetching ARI from: $_ARI_URL"
+  _get "$_ARI_URL"
+}
+
+#cert
+#computes and returns ARI selected renewal time, or empty string if unavailable
+_get_ari_renew_time() {
+  _cert="$1"
+
+  if ! _initAPI; then
+    return 1
+  fi
+
+  if [ -z "$ACME_RENEWAL_INFO" ]; then
+    _debug "ARI not supported by CA"
+    return 1
+  fi
+
+  _ari_response="$(_get_ARI "$_cert")"
+  _ari_ret="$?"
+  _debug2 "_ari_response" "$_ari_response"
+
+  if [ "$_ari_ret" != "0" ]; then
+    _err "Failed to get ARI response"
+    return 1
+  fi
+
+  _start="$(echo "$_ari_response" | _egrep_o '"start" *: *"[^"]*"' | cut -d '"' -f 4)"
+  _end="$(echo "$_ari_response" | _egrep_o '"end" *: *"[^"]*"' | cut -d '"' -f 4)"
+  _debug2 "ARI window start" "$_start"
+  _debug2 "ARI window end" "$_end"
+
+  if [ -z "$_start" ] || [ -z "$_end" ]; then
+    _err "Invalid ARI response: missing start and/or end"
+    return 1
+  fi
+
+  _explanationURL="$(echo "$_ari_response" | _egrep_o '"explanationURL" *: *"[^"]*"' | cut -d '"' -f 4)"
+  if [ "$_explanationURL" ]; then
+    _savedomainconf "Le_ARIExplanationURL" "$_explanationURL"
+    _info "ARI explanationURL: $_explanationURL"
+  fi
+
+  _start_ts="$(_date2time "$_start")"
+  _end_ts="$(_date2time "$_end")"
+  _debug2 "_start_ts" "$_start_ts"
+  _debug2 "_end_ts" "$_end_ts"
+
+  if [ "$_start_ts" -gt "$_end_ts" ]; then
+    _err "Invalid ARI window: start > end"
+    return 1
+  fi
+
+  _window="$(_math $_end_ts - $_start_ts)"
+  _debug2 "_window" "$_window"
+
+  _t=$(_time)
+  _random_percent="$(_math $_t % 100)"
+  _selected_ts="$(_math $_start_ts + $_window \* $_random_percent / 100)"
+  _debug2 "_selected_ts" "$_selected_ts"
+  _debug "ARI selected renewal time" "$(_time2str "$_selected_ts")"
+
+  printf "%s" "$_selected_ts"
+  return 0
 }
 
 # Detect profile file if not specified as environment variable
