@@ -6461,13 +6461,13 @@ deactivate() {
 #cert
 _getAKI() {
   _cert="$1"
-  openssl x509 -in "$_cert" -text -noout | grep "X509v3 Authority Key Identifier" -A 1 | _tail_n 1 | tr -d ' :'
+  ${ACME_OPENSSL_BIN:-openssl} x509 -in "$_cert" -ext authorityKeyIdentifier -noout  | _tail_n 1 | tr -d ' :'
 }
 
 #cert
 _getSerial() {
   _cert="$1"
-  openssl x509 -in "$_cert" -serial -noout | cut -d = -f 2
+  ${ACME_OPENSSL_BIN:-openssl} x509 -in "$_cert" -serial -noout | cut -d = -f 2
 }
 
 #cert
@@ -6488,12 +6488,12 @@ _getCertID() {
     return 1
   fi
 
-  _akiurl="$(echo "$_aki" | _h2b | _base64 | tr -d = | _url_encode)"
+  _akiurl="$(echo "$_aki" | _h2b | _base64 | _url_replace)"
   _debug2 "_akiurl" "$_akiurl"
-  _serurl="$(echo "$_ser" | _h2b | _base64 | tr -d = | _url_encode)"
+  _serurl="$(echo "$_ser" | _h2b | _base64 | _url_replace)"
   _debug2 "_serurl" "$_serurl"
 
-  printf "%s" "$_akiurl.$_serurl"
+  printf "%s.%s" "$_akiurl" "$_serurl"
 }
 
 #cert
